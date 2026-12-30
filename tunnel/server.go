@@ -147,10 +147,13 @@ type Session struct {
 	dnsCacheIdx  int
 	dnsCacheFill int
 
-	// L2 qmem CMC ring：仅 CMC 维度,挡晚到重放。命中后回合法空 DownPkt（不再执行命令）。
-	qmemCMC  [qmemSize]string
-	qmemIdx  int
-	qmemFill int
+	// L2 qmem 晚到重放 ring：键是完整 QNAME（大小写不敏感）+ qtype，不能只用 CMC。
+	// CMC 只有 4 hex（16 bit 随机），qmem 满 256 条后新查询的 CMC 可能撞上旧条目；
+	// 若只按 CMC 判重，会把新数据帧/控制帧误判成晚到重放并返回空包，造成 seq 缺口。
+	qmemNames [qmemSize]string
+	qmemTypes [qmemSize]uint16
+	qmemIdx   int
+	qmemFill  int
 
 	// 非阻塞 lazy hold pending 列表。Phase 2 允许最多 window 个 pending,
 	// 同 QNAME 仍合并到同一 pending 的 id2/from2 双发槽。
@@ -478,21 +481,24 @@ func (s *Session) lookupDNSCacheCI(name string, qtype uint16) *dnsCacheEntry {
 	return nil
 }
 
-// cmcInQmem —— L2：CMC 是否在 qmem 里见过。**必须**持有 s.mu。
-func (s *Session) cmcInQmem(cmc string) bool {
-	lower := strings.ToLower(cmc)
+// qmemContains —— L2：完整 QNAME（大小写不敏感）+ qtype 是否在 qmem 里见过。
+// 必须匹配完整查询，不能用 2 字节随机 CMC 作为唯一键；否则 CMC 碰撞会把新查询
+// 误判成晚到重放。**必须**持有 s.mu。
+func (s *Session) qmemContains(name string, qtype uint16) bool {
+	lower := strings.ToLower(name)
 	for i := 0; i < s.qmemFill; i++ {
-		if s.qmemCMC[i] == lower {
+		if s.qmemTypes[i] == qtype && s.qmemNames[i] == lower {
 			return true
 		}
 	}
 	return false
 }
 
-// saveToQmem —— L2：把 CMC 存进 qmem ring。**必须**持有 s.mu。
-// 在 handleDNSRequest 注册"首发"查询时调用。
-func (s *Session) saveToQmem(cmc string) {
-	s.qmemCMC[s.qmemIdx] = strings.ToLower(cmc)
+// saveToQmem —— L2：把完整 QNAME（大小写不敏感）+ qtype 存进 qmem ring。
+// 在 handleDNSRequest 注册"首发"查询时调用。**必须**持有 s.mu。
+func (s *Session) saveToQmem(name string, qtype uint16) {
+	s.qmemNames[s.qmemIdx] = strings.ToLower(name)
+	s.qmemTypes[s.qmemIdx] = qtype
 	s.qmemIdx = (s.qmemIdx + 1) % qmemSize
 	if s.qmemFill < qmemSize {
 		s.qmemFill++
@@ -780,7 +786,8 @@ func (st *Stream) startTCPWriter(session *Session) {
 //  3. L1 大小写不敏感缓存：路径上有"0x20-bit"随机化的解析器时，
 //     重传的 QNAME 字面变化但语义相同。
 //
-//  4. L2 qmem 晚到重放：CMC 已存过但 L1 已经轮转出去。回空 DownPkt。
+//  4. L2 qmem 晚到重放：完整 QNAME（大小写不敏感）+ qtype 已存过但 L1 已经轮转出去。
+//     只按 CMC 判重会因 16-bit CMC 碰撞误丢新查询（包括序列回绕后的新帧）。
 func (s *DNSServer) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 	if len(r.Question) == 0 {
 		return
@@ -818,7 +825,6 @@ func (s *DNSServer) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	cmc := strings.ToLower(tunnelParts[0])
 	sessionID := strings.ToUpper(tunnelParts[len(tunnelParts)-1])
 	metaStr := strings.ToLower(tunnelParts[len(tunnelParts)-2])
 	dataStr := strings.Join(tunnelParts[1:len(tunnelParts)-2], ".")
@@ -907,19 +913,19 @@ func (s *DNSServer) handleDNSRequest(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	// L2 qmem 晚到重放
-	if session.cmcInQmem(cmc) {
+	// L2 qmem 晚到重放（完整 QNAME + qtype；不能只看 CMC）
+	if session.qmemContains(qnameLower, question.Qtype) {
 		ack := session.upRecvSeq
 		session.mu.Unlock()
 		if s.debug {
-			log.Printf("  dedup: L2 qmem late-replay, empty DownPkt")
+			log.Printf("  dedup: L2 qmem late-replay, empty DownPkt (name=%s)", question.Name)
 		}
 		s.sendDownPkt(w, msg, question, session, &DownPkt{Ack: ack, LastFrag: true})
 		return
 	}
 
 	// 本 goroutine 是该查询的"首发"。记录 qmem。
-	session.saveToQmem(cmc)
+	session.saveToQmem(qnameLower, question.Qtype)
 	session.mu.Unlock()
 
 	if meta.IsControl {
@@ -1097,7 +1103,7 @@ func (s *DNSServer) handleControl(w dns.ResponseWriter, msg *dns.Msg, q dns.Ques
 		s.sendResponse(w, msg, q, session, "OK")
 
 	case cmdPoll:
-		s.handlePollWithAck(w, msg, q, session, meta.Param)
+		s.handlePollWithAck(w, msg, q, session, meta.Param, true)
 
 	case cmdOpenStream:
 		streamID := meta.Param
@@ -1271,7 +1277,13 @@ func (s *DNSServer) handleData(w dns.ResponseWriter, msg *dns.Msg, q dns.Questio
 		}
 	}
 
-	s.handlePollWithAck(w, msg, q, session, meta.Ack)
+	// Data frames carry upstream bytes and also 捎带 ack; they must not be
+	// lazy-held. During a large upload the target sends no downstream data for
+	// seconds, so holding every data query until lazyTimeout (1s) fills all
+	// window slots and caps throughput at roughly window*upPayload bytes/sec.
+	// Only pure polls should wait for downstream data; data frames return an
+	// empty ack immediately (or carry a downstream chunk if one is ready).
+	s.handlePollWithAck(w, msg, q, session, meta.Ack, false)
 }
 
 // handlePollWithAck —— 非阻塞下行 chunk 调度（参考 iodine 的 send_chunk_or_dataless）。
@@ -1281,7 +1293,7 @@ func (s *DNSServer) handleData(w dns.ResponseWriter, msg *dns.Msg, q dns.Questio
 //
 // 解析器重试由 pending 合并（handleDNSRequest 的 id2/from2 路径）和 L1 缓存处理，
 // 不再需要 inflight 合流或 lazyHeld 互斥。
-func (s *DNSServer) handlePollWithAck(w dns.ResponseWriter, msg *dns.Msg, q dns.Question, session *Session, downAck uint8) {
+func (s *DNSServer) handlePollWithAck(w dns.ResponseWriter, msg *dns.Msg, q dns.Question, session *Session, downAck uint8, allowLazy bool) {
 	session.mu.Lock()
 	session.lastActive = time.Now()
 	released := session.releaseDownAck(downAck)
@@ -1389,7 +1401,7 @@ func (s *DNSServer) handlePollWithAck(w dns.ResponseWriter, msg *dns.Msg, q dns.
 	}
 
 	// 无数据
-	if !session.lazyMode {
+	if !session.lazyMode || !allowLazy {
 		ack := session.upRecvSeq
 		session.mu.Unlock()
 		s.sendDownPkt(w, msg, q, session, &DownPkt{Ack: ack, LastFrag: true})
