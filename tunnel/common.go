@@ -123,6 +123,14 @@ const (
 	maxStreams = 254 // 单 session 最大并发 TCP 流（streamID 是 uint8,排除 0 用作"无流"哨兵）。
 )
 
+// validStreamID reports whether id is a usable stream ID. The wire format has
+// 8-bit IDs, but only 1..maxStreams (1..254) are valid: 0 is the "no stream"
+// sentinel and 255 must never be allocated because both upload and download
+// schedulers only scan 1..254.
+func validStreamID(id uint8) bool {
+	return id >= 1 && int(id) <= maxStreams
+}
+
 var (
 	// 不带 padding 的 Base32 / Base64：DNS label 不允许 '=' 之类的填充字符,
 	// 用 NoPadding 后字符数恰好对齐 5 bit / 6 bit 切分。

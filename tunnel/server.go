@@ -256,6 +256,9 @@ func (st *Stream) startTCPReader(session *Session) {
 			session.mu.Lock()
 			st.closed = true
 			session.mu.Unlock()
+			if st.conn != nil {
+				st.conn.Close()
+			}
 			if session.server != nil && session.server.debug {
 				log.Printf("stream %d: TCP read error/EOF: %v", st.id, err)
 			}
@@ -679,16 +682,32 @@ func (s *DNSServer) getOrCreateSession(sessionID string, meta UpMeta) (*Session,
 // openStream —— 给指定 streamID 建立到真实 TCP 目标的连接。
 //
 // 流程：
-//  1. 持锁检查 stream 是否已存在 → 是则幂等返回 nil。
+//  1. 持锁检查 stream：仍活跃则幂等返回 nil；已关闭的旧条目删除后重新拨号。
 //  2. 不持锁做 DNS 解析 + dial（最长 10s,不能持锁否则阻塞整个 session）。
 //  3. 持锁再次检查 + 注册 stream + 启动 reader / writer goroutine。
 func (s *DNSServer) openStream(session *Session, streamID uint8) error {
+	if !validStreamID(streamID) {
+		return fmt.Errorf("invalid stream ID %d", streamID)
+	}
 	session.mu.Lock()
-	if _, exists := session.streams[streamID]; exists {
+	existingStream, exists := session.streams[streamID]
+	if exists && !existingStream.closed {
 		session.mu.Unlock()
 		return nil
 	}
+	var oldConn net.Conn
+	if exists {
+		// Stream IDs are only 1..254 and wrap. A closed stream must not make a
+		// later cmdOpenStream for the same ID silently succeed without dialing a
+		// new TCP connection; otherwise the client's next request on the reused ID
+		// hangs forever. Drop the stale entry and dial a fresh stream below.
+		delete(session.streams, streamID)
+		oldConn = existingStream.conn
+	}
 	session.mu.Unlock()
+	if oldConn != nil {
+		oldConn.Close()
+	}
 
 	dialer := &net.Dialer{Timeout: 10 * time.Second}
 	host, port, err := net.SplitHostPort(s.tcpDest)
@@ -721,10 +740,17 @@ func (s *DNSServer) openStream(session *Session, streamID uint8) error {
 	st := &Stream{id: streamID, conn: conn, upSig: make(chan struct{}, 1)}
 
 	session.mu.Lock()
-	if _, exists := session.streams[streamID]; exists {
-		session.mu.Unlock()
-		conn.Close()
-		return nil
+	if existing, exists := session.streams[streamID]; exists {
+		if !existing.closed {
+			session.mu.Unlock()
+			conn.Close()
+			return nil
+		}
+		// Another goroutine replaced the stale entry while we were dialing; keep
+		// our new connection only if the entry is still closed/stale.
+		if existing.conn != nil {
+			existing.conn.Close()
+		}
 	}
 	session.streams[streamID] = st
 	session.lastActive = time.Now()
@@ -763,6 +789,9 @@ func (st *Stream) startTCPWriter(session *Session) {
 			continue
 		}
 		if closed {
+			if st.conn != nil {
+				st.conn.Close()
+			}
 			return
 		}
 		select {
@@ -1107,7 +1136,7 @@ func (s *DNSServer) handleControl(w dns.ResponseWriter, msg *dns.Msg, q dns.Ques
 
 	case cmdOpenStream:
 		streamID := meta.Param
-		if streamID == 0 {
+		if !validStreamID(streamID) {
 			s.sendResponse(w, msg, q, session, "ERR")
 			return
 		}
@@ -1128,12 +1157,16 @@ func (s *DNSServer) handleControl(w dns.ResponseWriter, msg *dns.Msg, q dns.Ques
 		session.mu.Lock()
 		st, ok := session.streams[streamID]
 		if ok {
-			if st.conn != nil {
-				st.conn.Close()
-			}
+			// The client has explicitly abandoned this stream. Remove it from the
+			// session map so a later cmdOpenStream can reuse the 1..254 stream ID
+			// and actually establish a new TCP connection.
+			delete(session.streams, streamID)
 			st.closed = true
 		}
 		session.mu.Unlock()
+		if ok && st.conn != nil {
+			st.conn.Close()
+		}
 		if ok && st.upSig != nil {
 			select {
 			case st.upSig <- struct{}{}:

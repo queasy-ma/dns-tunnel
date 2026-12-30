@@ -587,12 +587,20 @@ func (c *DNSClient) streamWriter(stream *clientStream) {
 //
 // 历史 bug（DESIGN.md §14 #6）：早期实现就是 `sid = nextSID++`,uint8 滚到 254
 // 后回到 1,如果旧 stream 还没关就会复用 ID,新连接的数据被写到旧 conn 上。
+// 另一历史 bug：nextSID 只在 uint8 溢出到 0 时才复位,254 之后会先分配出非法
+// ID 255（上传/下行调度器只扫描 1..254,该流的数据永远不会被调度）。现在在
+// maxStreams 处显式回绕,并由 validStreamID 保证只分配 1..254。
 func (c *DNSClient) allocStreamIDLocked() (uint8, bool) {
 	for tries := 0; tries < maxStreams; tries++ {
 		sid := c.nextSID
-		c.nextSID++
-		if c.nextSID == 0 {
+		if !validStreamID(sid) {
+			// Never hand out 0 or 255: both are outside the valid 1..254 range.
+			sid = 1
+		}
+		if int(sid) == maxStreams {
 			c.nextSID = 1
+		} else {
+			c.nextSID = sid + 1
 		}
 		if _, exists := c.streams[sid]; !exists {
 			return sid, true
